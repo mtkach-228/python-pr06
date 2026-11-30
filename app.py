@@ -4,10 +4,69 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
+from enum import Enum
+
 import pandas as pd
 import streamlit as st
+from google import genai
+from pydantic import BaseModel, Field
 
 DB = Path(__file__).parent / "kino.db"
+
+
+# ---------- ПР07: AI-аналіз відгуку (схема з картки PR07-F6Q) ----------
+MODEL = "gemini-3.1-flash-lite"
+
+
+class Tonalnist(str, Enum):
+    POZYTYVNYI = "позитивний"
+    NEITRALNYI = "нейтральний"
+    NEHATYVNYI = "негативний"
+
+
+class Aspekt(str, Enum):
+    SYUZHET = "сюжет"
+    AKTORSKA_HRA = "акторська гра"
+    VIZUALNYI_RYAD = "візуальний ряд"
+    ZVUK = "звук"
+    INSHE = "інше"
+
+
+class AnalizVidhukuPR07(BaseModel):
+    pidstava: str = Field(description="дослівна цитата з відгуку, на якій ґрунтується висновок")
+    tonalnist: Tonalnist
+    aspekt: Aspekt = Field(description="про що відгук насамперед")
+    plyusy: list[str] = Field(max_length=4, description="позитивні моменти, названі у відгуці (до 4); порожній список, якщо їх немає")
+    vpevnenist: float = Field(ge=0.0, le=1.0, description="впевненість у визначеній тональності від 0.0 до 1.0")
+
+
+SYSTEM = """Ти аналітик відгуків про фільми. Працюєш українською.
+Спирайся тільки на текст відгуку. Якщо значення в тексті немає — поверни null або порожній список, не вигадуй.
+Жодних пояснень поза полями схеми."""
+
+
+@st.cache_resource  # клієнт — ресурс, а не дані
+def klijent():
+    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+def analiz_pr07(text: str) -> AnalizVidhukuPR07 | None:
+    """Повертає розібраний об'єкт або None — але ніколи не кидає виняток."""
+    try:
+        resp = klijent().models.generate_content(
+            model=MODEL,
+            contents=f"Відгук про фільм:\n{text}",
+            config={
+                "system_instruction": SYSTEM,
+                "response_mime_type": "application/json",
+                "response_schema": AnalizVidhukuPR07,
+                "temperature": 0.0,
+                "max_output_tokens": 400,
+            },
+        )
+        return resp.parsed
+    except Exception:
+        return None
 
 
 @st.cache_resource
@@ -162,7 +221,7 @@ c1, c2 = st.columns(2)
 c1.metric("Медіанна тривалість (1960–1989), хв", f"{med_slice:.1f}")
 c2.metric("Фільмів у поточній вибірці", len(df))
 
-tab_dani, tab_grafiky, tab_forma = st.tabs(["Дані", "Графіки", "Додати нагороду"])
+tab_dani, tab_grafiky, tab_forma, tab_ai = st.tabs(["Дані", "Графіки", "Додати нагороду", "Аналіз відгуку"])
 
 with tab_dani:
     if df.empty:
@@ -226,3 +285,24 @@ with tab_forma:
             st.session_state["ostanniy_zapis"] = f"{obrany_film_label} — {fest_val}, {int(award_year)}, won={int(won)}"
             st.cache_data.clear()
             st.success("Запис додано до таблиці awards.")
+
+with tab_ai:
+    st.subheader("Аналіз відгуку (Gemini, structured output)")
+    with st.form("vidhuk"):
+        text = st.text_area("Ваш відгук про фільм")
+        nadislano_v = st.form_submit_button("Розібрати")
+
+    if nadislano_v and text.strip():
+        with st.spinner("Модель читає відгук…"):
+            r = analiz_pr07(text)
+        if r is None:
+            st.warning("AI-аналіз зараз недоступний (немає ключа, вичерпано квоту або API не відповів). Решта панелі працює.")
+        else:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Тональність", r.tonalnist.value)
+            m2.metric("Аспект", r.aspekt.value)
+            m3.metric("Впевненість", f"{r.vpevnenist:.2f}")
+            st.markdown("**Підстава (цитата з відгуку):**")
+            st.info(r.pidstava)
+            st.markdown("**Плюси:** " + (", ".join(r.plyusy) if r.plyusy else "—"))
+            st.caption("Висновок моделі ґрунтується на цитаті вище; текст відгуку — недовірені дані, перевіряйте підставу.")
